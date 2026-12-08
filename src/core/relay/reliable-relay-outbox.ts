@@ -4,6 +4,7 @@ import { WebSocket } from "ws";
 import {
   compactRelayMessageForTransport,
   disconnectRelaySocketForRecovery,
+  RELAY_WS_BACKPRESSURE_HIGH_WATER_MARK_BYTES,
   sendRelayJson,
 } from "./relay-server-connection.js";
 import type { RelayReliableDeliveryMode } from "./reliable-delivery-protocol.js";
@@ -15,6 +16,13 @@ import {
 
 export const RELIABLE_RELAY_OUTBOX_MAX_ENTRIES = 1_024;
 export const RELIABLE_RELAY_OUTBOX_MAX_BYTES = 64 * 1024 * 1024;
+/**
+ * 单条可靠帧上限：必须明显低于 WebSocket 高水位（4MB）。
+ * 否则重放这一帧期间 bufferedAmount 已超高水位，任何并发小帧都会触发 1013 relay_backpressure，
+ * 帧永远拿不到 ACK、永远留在 WAL，形成“连上即断”的死循环。取一半为并发的非可靠帧留出余量。
+ */
+export const RELIABLE_RELAY_OUTBOX_MAX_ENTRY_BYTES = RELAY_WS_BACKPRESSURE_HIGH_WATER_MARK_BYTES / 2;
+export const RELIABLE_RELAY_RESPONSE_TOO_LARGE_CODE = "response_too_large";
 export const RELIABLE_RELAY_ACK_TIMEOUT_MS = 30_000;
 export const RELIABLE_RELAY_OUTBOX_STORAGE_SCOPE = "profile_relay_gateway_disk" as const;
 // Keep these in sync with Relay host-server validation. Rejecting locally avoids
@@ -47,13 +55,14 @@ export type ReliableRelayOutboxEnqueueResult =
   | { status: "accepted"; key: string; duplicate: boolean }
   | {
     status: "rejected";
-    reason: "outbox_full" | "invalid_message" | "storage_unavailable";
+    reason: "outbox_full" | "entry_too_large" | "invalid_message" | "storage_unavailable";
     error: Error;
   };
 
 export type ReliableRelayOutboxOptions = {
   maxEntries?: number;
   maxBytes?: number;
+  maxEntryBytes?: number;
   ackTimeoutMs?: number;
   now?: () => number;
   setTimer?: (callback: () => void, delayMs: number) => TimerHandle;
@@ -71,6 +80,7 @@ export type ReliableRelayOutboxOptions = {
 export class ReliableRelayOutbox {
   private readonly maxEntries: number;
   private readonly maxBytes: number;
+  private readonly maxEntryBytes: number;
   private readonly ackTimeoutMs: number;
   private readonly now: () => number;
   private readonly setTimer: NonNullable<ReliableRelayOutboxOptions["setTimer"]>;
@@ -81,6 +91,7 @@ export class ReliableRelayOutbox {
   private connection?: OutboxConnection;
   private sending?: { key: string; socket: WebSocket; attempt: number };
   private ackTimer?: TimerHandle;
+  private healthyWaiter?: { socket: WebSocket; callback: () => void };
   private totalBytes = 0;
 
   constructor(
@@ -89,6 +100,7 @@ export class ReliableRelayOutbox {
   ) {
     this.maxEntries = positiveInteger(options.maxEntries, RELIABLE_RELAY_OUTBOX_MAX_ENTRIES);
     this.maxBytes = positiveInteger(options.maxBytes, RELIABLE_RELAY_OUTBOX_MAX_BYTES);
+    this.maxEntryBytes = positiveInteger(options.maxEntryBytes, RELIABLE_RELAY_OUTBOX_MAX_ENTRY_BYTES);
     this.ackTimeoutMs = positiveInteger(options.ackTimeoutMs, RELIABLE_RELAY_ACK_TIMEOUT_MS);
     this.now = options.now ?? Date.now;
     this.setTimer = options.setTimer ?? ((callback, delayMs) => {
@@ -117,7 +129,11 @@ export class ReliableRelayOutbox {
     }
   }
 
-  attach(socket: WebSocket, deliveryMode: RelayReliableDeliveryMode): void {
+  /**
+   * `onDeliveryHealthy` 在该连接上首次满足“积压已清空”或“收到首个 ACK”时同步回调一次。
+   * 重连退避据此判定连接真正可用：握手成功但积压帧持续被断开的连接不会重置退避。
+   */
+  attach(socket: WebSocket, deliveryMode: RelayReliableDeliveryMode, onDeliveryHealthy?: () => void): void {
     if (this.sending && this.sending.socket !== socket) {
       const entry = this.entries.get(this.sending.key);
       if (entry) entry.sentSocket = undefined;
@@ -125,10 +141,13 @@ export class ReliableRelayOutbox {
     }
     this.cancelAckTimer();
     this.connection = { socket, deliveryMode };
+    this.healthyWaiter = onDeliveryHealthy ? { socket, callback: onDeliveryHealthy } : undefined;
     this.flush();
+    this.notifyDeliveryHealthyIfDrained();
   }
 
   detach(socket: WebSocket): void {
+    if (this.healthyWaiter?.socket === socket) this.healthyWaiter = undefined;
     if (this.connection?.socket === socket) {
       this.connection = undefined;
       this.cancelAckTimer();
@@ -171,7 +190,7 @@ export class ReliableRelayOutbox {
     const key = `event_ack:${normalized}`;
     const entry = this.entries.get(key);
     if (!entry || entry.mode !== "event_ack") return false;
-    return this.remove(key, entry);
+    return this.acknowledgeEntry(key, entry);
   }
 
   acknowledgeResponse(requestId: string, responsePhase?: string): boolean {
@@ -182,13 +201,14 @@ export class ReliableRelayOutbox {
     const key = `response_ack:${id}:${phase}`;
     const entry = this.entries.get(key);
     if (!entry || entry.mode !== "response_ack") return false;
-    return this.remove(key, entry);
+    return this.acknowledgeEntry(key, entry);
   }
 
   clear(): void {
     this.cancelAckTimer();
     this.sending = undefined;
     this.connection = undefined;
+    this.healthyWaiter = undefined;
     for (const [key, entry] of [...this.entries]) this.remove(key, entry, false);
   }
 
@@ -197,6 +217,7 @@ export class ReliableRelayOutbox {
     this.cancelAckTimer();
     this.sending = undefined;
     this.connection = undefined;
+    this.healthyWaiter = undefined;
     this.storage?.close();
   }
 
@@ -215,6 +236,7 @@ export class ReliableRelayOutbox {
   get isIdleForRegistryEviction(): boolean {
     return this.entries.size === 0
       && this.connection === undefined
+      && this.healthyWaiter === undefined
       && this.sending === undefined
       && this.ackTimer === undefined;
   }
@@ -222,7 +244,24 @@ export class ReliableRelayOutbox {
   private enqueue(
     input: Omit<OutboxEntry, "byteLength" | "contentHash" | "attempt">,
   ): ReliableRelayOutboxEnqueueResult {
-    const snapshot = snapshotRelayMessage(input.message);
+    let snapshot = snapshotRelayMessage(input.message);
+    if (snapshot.byteLength > this.maxEntryBytes) {
+      if (input.mode === "event_ack") {
+        // terminal 事件不能被改写成别的内容；拒绝入队（不落盘、不断连），
+        // 由调用方有限次重试后放弃，客户端经按字节预算分页的 history 恢复该消息。
+        const error = new Error(
+          `reliable_relay_entry_too_large key=${input.key} bytes=${snapshot.byteLength} maxBytes=${this.maxEntryBytes}`,
+        );
+        this.report(error);
+        return { status: "rejected", reason: "entry_too_large", error };
+      }
+      // 控制面响应用同 id / responsePhase 的确定性错误 res 替换：请求方得到显式失败而不是无限等待，
+      // 同一超大响应重复入队得到同一替换内容，因此仍能按 contentHash 判重。
+      this.report(new Error(
+        `reliable_relay_response_too_large key=${input.key} bytes=${snapshot.byteLength} maxBytes=${this.maxEntryBytes}`,
+      ));
+      snapshot = snapshotRelayMessage(oversizedResponseReplacement(input.message, snapshot.byteLength, this.maxEntryBytes));
+    }
     const existing = this.entries.get(input.key);
     if (existing) {
       if (existing.contentHash !== snapshot.contentHash) {
@@ -332,15 +371,47 @@ export class ReliableRelayOutbox {
     }
     this.entries.delete(key);
     this.totalBytes = Math.max(0, this.totalBytes - entry.byteLength);
+    this.notifyDeliveryHealthyIfDrained();
     this.scheduleAckHealthCheck();
     if (flush) this.flush();
     return true;
+  }
+
+  private acknowledgeEntry(key: string, entry: OutboxEntry): boolean {
+    const removed = this.remove(key, entry);
+    if (removed) this.notifyDeliveryHealthy();
+    return removed;
+  }
+
+  private notifyDeliveryHealthyIfDrained(): void {
+    if (this.entries.size === 0) this.notifyDeliveryHealthy();
+  }
+
+  /** 仅对当前连接回调一次；回调异常不影响投递所有权。 */
+  private notifyDeliveryHealthy(): void {
+    const waiter = this.healthyWaiter;
+    if (!waiter || this.connection?.socket !== waiter.socket) return;
+    this.healthyWaiter = undefined;
+    try {
+      waiter.callback();
+    } catch (value) {
+      this.report(asError(value));
+    }
   }
 
   private restore(stored: StoredReliableRelayOutboxEntry): void {
     const snapshot = snapshotRelayMessage(stored.message);
     if (snapshot.byteLength !== stored.byteLength || snapshot.contentHash !== stored.contentHash) {
       throw new Error(`reliable_outbox_store_content_mismatch key=${stored.key}`);
+    }
+    if (stored.byteLength > this.maxEntryBytes) {
+      // 旧版本写入的超大帧永远无法在高水位内送达，保留只会让每次重连都被背压断开；
+      // 启动时显式移除并记录，打破“毒丸”死循环。
+      this.storage?.remove(stored.key);
+      this.report(new Error(
+        `reliable_outbox_store_oversized_entry_discarded key=${stored.key} bytes=${stored.byteLength} maxBytes=${this.maxEntryBytes}`,
+      ));
+      return;
     }
     if (stored.mode === "event_ack") {
       const terminal = buildAcknowledgedTerminalEnvelope(this.gatewayId, snapshot.message);
@@ -422,6 +493,21 @@ function storedEntry(entry: OutboxEntry): StoredReliableRelayOutboxEntry {
     contentHash: entry.contentHash,
     mode: entry.mode,
     ...(entry.deliveryId ? { deliveryId: entry.deliveryId } : {}),
+  };
+}
+
+function oversizedResponseReplacement(message: unknown, byteLength: number, maxBytes: number): Record<string, unknown> {
+  const envelope = asRecord(message) ?? {};
+  const responsePhase = normalizedString(envelope.responsePhase);
+  return {
+    type: "res",
+    id: envelope.id,
+    ok: false,
+    ...(responsePhase ? { responsePhase } : {}),
+    error: {
+      code: RELIABLE_RELAY_RESPONSE_TOO_LARGE_CODE,
+      message: `${RELIABLE_RELAY_RESPONSE_TOO_LARGE_CODE} bytes=${byteLength} maxBytes=${maxBytes}`,
+    },
   };
 }
 

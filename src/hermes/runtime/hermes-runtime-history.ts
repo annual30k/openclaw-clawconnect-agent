@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
 import type { LocalResult } from "../../core/command-types.js";
 import { canonicalizeMobileAssistantText } from "../../core/relay/mobile-chat-run-bridge.js";
+import {
+  compactHistoryResponseForRelay,
+  HistoryPageTooLargeError,
+  jsonByteLength,
+  readHistoryPageWithinByteBudget,
+} from "../../core/relay/history-response-budget.js";
 import { buildHistorySnapshotPage } from "../../core/relay/timeline-event-builder.js";
 import type { TimelineContentBlock } from "../../core/relay/timeline-event-log.js";
 import { isTerminalHermesAssistantMessage } from "./hermes-runtime-history-completion.js";
@@ -78,6 +84,28 @@ export function clearHermesHistoryCache(): void {
   hermesHistoryCache.clear();
 }
 
+/**
+ * 发往 Relay 的 Hermes chat.history：去掉 legacy `messages` / `items` 重复数组后，
+ * 按字节预算确定性缩小 limit；limit=1 仍超预算时返回显式错误，而不是产出超大帧。
+ */
+export async function runHermesRelayChatHistory(params: unknown): Promise<LocalResult> {
+  const record = toRecord(params);
+  try {
+    return await readHistoryPageWithinByteBudget<LocalResult>({
+      requestedLimit: normalizeHistoryLimit(record.limit),
+      read: async (limit) => {
+        const result = await runHermesChatHistory({ ...record, limit });
+        return result.ok ? { ok: true, payload: compactHistoryResponseForRelay(result.payload) } : result;
+      },
+      // 失败结果体积很小且必须原样返回，只对成功页面计量。
+      measureBytes: (result) => (result.ok ? jsonByteLength(result.payload) : 0),
+    });
+  } catch (error) {
+    if (error instanceof HistoryPageTooLargeError) return { ok: false, error: error.message };
+    throw error;
+  }
+}
+
 export async function runHermesChatHistory(params: unknown): Promise<LocalResult> {
   const record = toRecord(params);
   const sessionKey = stringParam(record, "sessionKey", "session_key", "key", "session") ?? "main";
@@ -88,37 +116,50 @@ export async function runHermesChatHistory(params: unknown): Promise<LocalResult
   const cursorSeq = parseHistoryCursorSeq(record.cursor);
   const direction = normalizeHistoryDirection(record.direction);
   const resolved = await resolveHermesSessionIdFromParams(record);
-  if (resolved.sessionId) {
-    const stateDbPage = await queryHermesHistoryPageFromStateDb({
-      sessionId: resolved.sessionId,
-      limit,
-      cursorSeq,
-      direction,
+  if (!resolved.sessionId) {
+    // 移动会话尚未映射到 Hermes 会话（新会话首轮在结束前才会建立映射）：
+    // Host 此时“定位不到会话”，必须返回不带 sourceOrderScope 的空页，
+    // 不能拿移动端 sessionKey 冒充 Hermes 会话 id 生成权威 scope，
+    // 否则 Relay 会把这页当成“会话确实为空”，丢掉已收下但 Hermes 尚未提交的用户行。
+    return buildHermesHistoryResult({
+      sessionKey,
+      profileId,
+      projectionGatewayId,
+      projectionVersion,
+      sourceSessionResolved: false,
+      cursor: typeof record.cursor === "string" ? record.cursor : undefined,
+      page: { messages: [], hasMore: false },
     });
-    if (stateDbPage) {
-      const messages = normalizeHermesHistoryMessages({
-        sessionId: stateDbPage.sessionId,
-        messages: stateDbPage.messages,
-        contextUser: stateDbPage.contextUser,
-      }, {
-        stateDbSessionId: stateDbPage.sessionId,
-        projectionVersion,
-      });
-      return buildHermesHistoryResult({
-        sessionKey,
-        profileId,
-        projectionGatewayId,
-        projectionVersion,
-        sessionId: stateDbPage.sessionId,
-        cursor: typeof record.cursor === "string" ? record.cursor : undefined,
-        page: {
-          messages,
-          hasMore: stateDbPage.hasMore,
-          nextCursor: stateDbPage.nextCursor,
-          newestCursor: stateDbPage.newestCursor,
-        },
-      });
-    }
+  }
+  const stateDbPage = await queryHermesHistoryPageFromStateDb({
+    sessionId: resolved.sessionId,
+    limit,
+    cursorSeq,
+    direction,
+  });
+  if (stateDbPage) {
+    const messages = normalizeHermesHistoryMessages({
+      sessionId: stateDbPage.sessionId,
+      messages: stateDbPage.messages,
+      contextUser: stateDbPage.contextUser,
+    }, {
+      stateDbSessionId: stateDbPage.sessionId,
+      projectionVersion,
+    });
+    return buildHermesHistoryResult({
+      sessionKey,
+      profileId,
+      projectionGatewayId,
+      projectionVersion,
+      sessionId: stateDbPage.sessionId,
+      cursor: typeof record.cursor === "string" ? record.cursor : undefined,
+      page: {
+        messages,
+        hasMore: stateDbPage.hasMore,
+        nextCursor: stateDbPage.nextCursor,
+        newestCursor: stateDbPage.newestCursor,
+      },
+    });
   }
 
   const exportResult = await runHermesSessionExport({
@@ -169,19 +210,29 @@ function buildHermesHistoryResult(params: {
   projectionVersion?: 3;
   sessionId?: string;
   cursor?: string;
+  /** false 表示 Host 无法把移动会话定位到 Hermes 会话；此时页面不携带 source scope。 */
+  sourceSessionResolved?: boolean;
   page: { messages: HermesHistoryMessage[]; hasMore: boolean; nextCursor?: string; newestCursor?: string };
 }): LocalResult {
   const { sessionKey, sessionId, page } = params;
   const projectionGatewayId = params.projectionVersion === 3
     ? requireHermesProjectionIdentity(params.projectionGatewayId, "gatewayId")
     : "clawconnect";
-  const sourceSessionId = params.projectionVersion === 3
-    ? requireHermesProjectionIdentity(sessionId, "sourceSessionId")
-    : sessionId ?? sessionKey;
-  const sourceOrderScope = hermesSourceOrderScope({
-    profileId: params.profileId,
-    sessionId: sourceSessionId,
-  });
+  const sourceSessionResolved = params.sourceSessionResolved !== false;
+  if (!sourceSessionResolved && page.messages.length > 0) {
+    throw new Error("Hermes history rows require a resolved source session");
+  }
+  const sourceSessionId = !sourceSessionResolved
+    ? sessionKey
+    : params.projectionVersion === 3
+      ? requireHermesProjectionIdentity(sessionId, "sourceSessionId")
+      : sessionId ?? sessionKey;
+  const sourceOrderScope = sourceSessionResolved
+    ? hermesSourceOrderScope({
+      profileId: params.profileId,
+      sessionId: sourceSessionId,
+    })
+    : undefined;
   const payload = {
     sessionKey,
     ...(sessionId ? { sessionId } : {}),
@@ -214,7 +265,7 @@ function buildHermesHistoryResult(params: {
               producerId: params.profileId ?? "default",
               sourceSessionId,
               sourceMessageId,
-              sourceOrderScope,
+              sourceOrderScope: requireHermesProjectionIdentity(sourceOrderScope, "sourceOrderScope"),
               sourceOrderSeq: seq,
               sourceRole: message.role as "user" | "assistant" | "tool" | "system",
               timelineDelivery: "independent",
@@ -238,7 +289,7 @@ function buildHermesHistoryResult(params: {
         };
       }),
       attachments: [],
-      ...(params.projectionVersion === 3 ? { sourceOrderScope } : {}),
+      ...(params.projectionVersion === 3 && sourceOrderScope ? { sourceOrderScope } : {}),
     }),
   };
   return { ok: true, payload };

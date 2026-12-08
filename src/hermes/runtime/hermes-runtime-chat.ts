@@ -11,6 +11,7 @@ import {
 import {
   isHermesResumePolicyMismatchError,
   isHermesUnknownSkillError,
+  isHermesApiSessionWriteRefusedError,
   isHermesUnresumableMappedSessionError,
   sanitizeHermesChatOutput,
 } from "./hermes-runtime-process.js";
@@ -179,22 +180,21 @@ async function runHermesChatPrepared(params: {
   // 会话级思考等级覆盖在本轮开始时一次性解析，API 与 CLI（含重试）使用同一值。
   const reasoningEffort = await resolveHermesSessionReasoningEffort(params.context.gatewayId, params.sessionKey);
   try {
-    // File delivery is fail-closed and must be backed by the local
-    // clawconnect send-file tool.  The API stream publishes assistant deltas
-    // before its final tool evidence is persisted, so route these turns
-    // through the CLI path where the answer is buffered until verification.
-    const apiChat = preparationPlan.preloadFileTransferSkill
-      ? undefined
-      : await tryRunHermesApiChat({
-        message: params.preparedMessage.apiMessage,
-        instructions: params.preparedMessage.apiInstructions,
-        sessionKey: params.sessionKey,
-        resume,
-        preloadedSkillNames: preloadedSkillContext.skillNames,
-        requiredToolsets: preloadedSkillContext.requiredToolsets,
-        reasoningEffort,
-        context: params.context,
-      });
+    // 移动端每轮都开放文件传输能力，但这不能让整轮放弃 API 流式：
+    // API Server 健康且 file-transfer 所需 toolset（terminal）已启用时走 API，
+    // 正文增量实时下发；send-file 是否真实发生仍在终态后用 state.db 证据校验，
+    // 校验结果替换同一条助手消息的终稿（fail-closed 不变）。
+    // 只有 API 不可用或无法确认所需 toolset 时，tryRunHermesApiChat 返回 undefined，回退缓冲式 CLI。
+    const apiChat = await tryRunHermesApiChat({
+      message: params.preparedMessage.apiMessage,
+      instructions: params.preparedMessage.apiInstructions,
+      sessionKey: params.sessionKey,
+      resume,
+      preloadedSkillNames: preloadedSkillContext.skillNames,
+      requiredToolsets: preloadedSkillContext.requiredToolsets,
+      reasoningEffort,
+      context: params.context,
+    });
     if (apiChat) {
       const recoveredOutput = await recoverEmptyHermesApiOutputFromHistory({
         output: apiChat.output,
@@ -224,14 +224,17 @@ async function runHermesChatPrepared(params: {
       // preserves every previously completed turn for the next request.
       throw error;
     }
-    if (!mappedResume || !isHermesUnresumableMappedSessionError(error)) {
-      throw error;
-    }
-    await forgetHermesSession(params.sessionKey, mappedResume);
-    resume = undefined;
-    const retryApiChat = preparationPlan.preloadFileTransferSkill
-      ? undefined
-      : await tryRunHermesApiChat({
+    if (resume && isHermesApiSessionWriteRefusedError(error)) {
+      // 续写的是 CLI/本地会话，API 无权写入：保留映射与会话，落到下方 CLI 路径续写同一会话。
+      // 这类会话因此没有正文增量；新建会话仍走 API 流式。
+      console.warn(`[hermes] API refused to write session ${resume}; continuing it through the CLI`);
+    } else {
+      if (!mappedResume || !isHermesUnresumableMappedSessionError(error)) {
+        throw error;
+      }
+      await forgetHermesSession(params.sessionKey, mappedResume);
+      resume = undefined;
+      const retryApiChat = await tryRunHermesApiChat({
         message: params.preparedMessage.apiMessage,
         instructions: params.preparedMessage.apiInstructions,
         sessionKey: params.sessionKey,
@@ -240,28 +243,29 @@ async function runHermesChatPrepared(params: {
         reasoningEffort,
         context: params.context,
       });
-    if (retryApiChat) {
-      const recoveredOutput = await recoverEmptyHermesApiOutputFromHistory({
-        output: retryApiChat.output,
-        hermesSessionId: retryApiChat.hermesSessionId,
-        sessionKey: params.sessionKey,
-        userMessage: params.rawMessage,
-        sourceRunId: params.sourceRunId,
-        abortSignal: params.context.abortSignal,
-      });
-      const visibleOutput = requireVisibleHermesOutput(recoveredOutput || retryApiChat.output);
-      return {
-        ...retryApiChat,
-        output: visibleOutput,
-        ...(await verifyHermesFileTransferIfRequired({
-          plan: preparationPlan,
-          gatewayId: params.context.gatewayId ?? "clawconnect",
+      if (retryApiChat) {
+        const recoveredOutput = await recoverEmptyHermesApiOutputFromHistory({
+          output: retryApiChat.output,
+          hermesSessionId: retryApiChat.hermesSessionId,
           sessionKey: params.sessionKey,
-          sessionId: retryApiChat.hermesSessionId,
+          userMessage: params.rawMessage,
           sourceRunId: params.sourceRunId,
+          abortSignal: params.context.abortSignal,
+        });
+        const visibleOutput = requireVisibleHermesOutput(recoveredOutput || retryApiChat.output);
+        return {
+          ...retryApiChat,
           output: visibleOutput,
-        })),
-      };
+          ...(await verifyHermesFileTransferIfRequired({
+            plan: preparationPlan,
+            gatewayId: params.context.gatewayId ?? "clawconnect",
+            sessionKey: params.sessionKey,
+            sessionId: retryApiChat.hermesSessionId,
+            sourceRunId: params.sourceRunId,
+            output: visibleOutput,
+          })),
+        };
+      }
     }
   }
   const beforeSessions = await listHermesSessions();

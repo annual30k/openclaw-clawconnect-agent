@@ -576,6 +576,19 @@ test("runHermesChatHistory returns an empty page for unmapped mobile sessions in
     const payload = result.payload as { messages: unknown[]; timelineSnapshot: { messages: unknown[] } };
     assert.deepEqual(payload.messages, []);
     assert.deepEqual(payload.timelineSnapshot.messages, []);
+
+    // Relay 走 projection v3：未映射会话必须是“定位不到”的无 scope 空页，
+    // 不能用移动端 sessionKey 生成权威 sourceOrderScope（否则 Relay 会丢掉等待 Host 提交的用户行）。
+    const relayResult = await runHermesChatHistory({
+      sessionKey: "mobile-new-session",
+      limit: 10,
+      projectionVersion: 3,
+      projectionGatewayId: "gw_hermes",
+    });
+    assert.equal(relayResult.ok, true);
+    const relayPayload = (relayResult as { payload: { timelineSnapshot: { messages: unknown[]; extensions?: Record<string, unknown> } } }).payload;
+    assert.deepEqual(relayPayload.timelineSnapshot.messages, []);
+    assert.equal(relayPayload.timelineSnapshot.extensions?.sourceOrderScope, undefined);
   } finally {
     restoreEnv("CLAWCONNECT_HERMES_SESSION_STORE", previousStore);
     restoreEnv("HERMES_BIN", previousHermesBin);

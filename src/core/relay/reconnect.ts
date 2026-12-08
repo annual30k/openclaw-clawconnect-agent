@@ -7,7 +7,7 @@ export interface ReconnectOptions {
 
 export interface ReconnectSession {
   /**
-   * 连接完成 Relay 握手后调用。之后这条连接再断开时，下一次重试从初始退避重新计数，
+   * 连接完成 Relay 握手且可靠投递健康（积压清空或收到首个 ACK）后调用。之后这条连接再断开时，下一次重试从初始退避重新计数，
    * 而不是沿用之前累积到上限的等待时间。
    */
   markEstablished(): void;

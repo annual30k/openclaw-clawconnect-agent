@@ -128,7 +128,7 @@ export interface HermesRelayManagerOptions {
   capabilities?: string[];
   signal?: AbortSignal;
   onConnected?: () => void;
-  /** Relay hello 校验通过并挂载可靠投递 outbox 后触发；仅此时才算一次成功连接。 */
+  /** Relay hello 校验通过、可靠投递 outbox 挂载且投递健康（积压清空或收到首个 ACK）后触发；仅此时才算一次成功连接并重置重连退避。 */
   onRelayReady?: () => void;
   onDisconnected?: (closeCode: number) => void;
   /** @internal Allows deterministic protocol-negotiation timeout tests. */
@@ -217,7 +217,8 @@ export async function runHermesRelayManagerWithDependencies(
       if (enqueue.status === "not_reliable") return undefined;
       if (enqueue.status === "accepted") return { status: "delivered" };
       console.error(`[hermes-relay] reliable frame rejected reason=${enqueue.reason}: ${enqueue.error.message}`);
-      disconnectRelaySocketForRecovery(relayWs, "reliable_outbox_overload");
+      // 超大单帧与连接健康无关，断连重连只会重复同一失败；其余拒绝原因说明本连接/存储不可用。
+      if (enqueue.reason !== "entry_too_large") disconnectRelaySocketForRecovery(relayWs, "reliable_outbox_overload");
       return { status: "retryable", error: enqueue.error };
     };
     const reportSendResult = (result: RelaySendResult): void => {
@@ -335,10 +336,11 @@ export async function runHermesRelayManagerWithDependencies(
             relayHelloTimer = undefined;
           }
           const deliveryMode = reliableDeliveryModeFromRelayHello(msg);
-          deliveryOutbox.attach(relayWs, deliveryMode);
+          // 投递健康（积压清空或首个 ACK）才算连接就绪：握手成功但积压帧被反复背压断开时，
+          // 不重置重连退避，避免 500ms 级闪断闪连。
+          deliveryOutbox.attach(relayWs, deliveryMode, () => opts.onRelayReady?.());
           console.log(`[hermes-relay] reliable delivery mode=${deliveryMode}`);
           cronChangeRelay = dependencies.startCronChangeRelay?.({ gatewayId: opts.gatewayId, send });
-          opts.onRelayReady?.();
           return;
         }
         if (msg.type === "event_ack") {

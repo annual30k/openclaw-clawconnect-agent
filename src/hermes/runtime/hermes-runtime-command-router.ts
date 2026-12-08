@@ -17,7 +17,7 @@ import {
 import { runHermesLifecycle } from "./hermes-runtime-lifecycle.js";
 import { runHermesModelList, runHermesModelSelect } from "./hermes-runtime-models.js";
 import { runHermesLogs } from "./hermes-runtime-command-utils.js";
-import { runHermesChatHistory } from "./hermes-runtime-history.js";
+import { runHermesRelayChatHistory } from "./hermes-runtime-history.js";
 import {
   runHermesDashboardStart,
   runHermesMcpAdd,
@@ -51,7 +51,7 @@ export function handleHermesCommand(
 ): LocalResult | Promise<LocalResult> | null {
   switch (method) {
     case "chat.history":
-      return runHermesChatHistory(
+      return runHermesRelayChatHistory(
         context.gatewayId
           ? {
               ...(params && typeof params === "object" && !Array.isArray(params)

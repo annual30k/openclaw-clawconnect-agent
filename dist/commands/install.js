@@ -7,7 +7,7 @@ import { pruneRegistrationBackups } from "../config/config-backups.js";
 import { pairCommandForProfile, resetCommandForProfile } from "./profile-hints.js";
 import { clearReliableRelayOutboxStorage } from "../core/relay/reliable-relay-outbox-store.js";
 import { configExists, readConfig } from "../config/config.js";
-import { ensureHermesApiServer } from "../hermes/runtime/hermes-api-bootstrap.js";
+import { prepareHermesApiRuntime } from "../hermes/runtime/hermes-api-toolsets.js";
 export function isInstalled() {
     return getServiceStatus().installed;
 }
@@ -25,12 +25,18 @@ export function installCommand() {
         return;
     }
     if (readConfig().gatewayType === "hermes") {
-        const apiSetup = ensureHermesApiServer();
-        if (apiSetup === "configured") {
+        const apiSetup = prepareHermesApiRuntime();
+        if (apiSetup.api === "configured") {
             console.log("Hermes API Server enabled for synchronized text streaming.");
         }
-        else if (apiSetup === "explicit-local") {
+        else if (apiSetup.api === "explicit-local") {
             console.log("Hermes local CLI mode explicitly selected; assistant text deltas are unavailable.");
+        }
+        if (apiSetup.terminalToolset === "enabled") {
+            console.log("Hermes API Server terminal toolset enabled so mobile turns can stream through the API.");
+        }
+        else if (apiSetup.terminalToolset === "unavailable") {
+            console.warn("Could not confirm the Hermes API Server terminal toolset; mobile turns will fall back to the CLI without text streaming. Run: hermes tools enable --platform api_server terminal");
         }
     }
     const started = installService();

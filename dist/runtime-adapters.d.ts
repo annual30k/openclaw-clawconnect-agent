@@ -9,7 +9,7 @@ export type GatewayRuntimeContext = {
     };
     signal: AbortSignal;
     onConnected: () => void;
-    /** Relay 握手（hello 校验 + 可靠投递挂载）完成后触发；用于重置重连退避。 */
+    /** Relay hello 校验通过、可靠投递 outbox 挂载且投递健康（积压清空或收到首个 ACK）后触发；仅此时才算一次成功连接并重置重连退避。 */
     onRelayReady: () => void;
     onDisconnected: (closeCode: number) => void;
 };

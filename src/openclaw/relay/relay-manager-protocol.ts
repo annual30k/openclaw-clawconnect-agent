@@ -48,7 +48,7 @@ export interface RelayManagerOptions {
   gatewayToken?: string;
   gatewayPassword?: string;
   onConnected?: () => void;
-  /** Relay hello 校验通过并挂载可靠投递 outbox 后触发；仅此时才算一次成功连接。 */
+  /** Relay hello 校验通过、可靠投递 outbox 挂载且投递健康（积压清空或收到首个 ACK）后触发；仅此时才算一次成功连接并重置重连退避。 */
   onRelayReady?: () => void;
   onDisconnected?: (closeCode: number) => void;
   /** @internal Allows deterministic protocol-negotiation timeout tests. */

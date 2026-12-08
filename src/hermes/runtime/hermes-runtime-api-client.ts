@@ -177,6 +177,17 @@ async function runHermesApiChat(
   if ((params.preloadedSkillNames?.length ?? 0) > 0 && !preloadedSkillPrompt) {
     return undefined;
   }
+  if (!params.resume) {
+    // 新会话在确定走 API 后立即登记“移动会话 → Hermes 会话”映射：
+    // 首轮进行中的 history 请求才能定位到同一 Hermes 会话并读到已写入的用户行，
+    // 而不是等整轮结束后才可查询。结束时的登记只会刷新同一映射的标签。
+    await rememberHermesSession(params.sessionKey, {
+      sessionKey: params.sessionKey,
+      hermesSessionId: sessionId,
+      displayName: params.sessionKey,
+      kind: "hermes",
+    });
+  }
   const instructions = combineHermesApiInstructions(params.instructions, preloadedSkillPrompt);
   let parsed: Awaited<ReturnType<typeof consumeHermesApiChatStream>>;
   try {

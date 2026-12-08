@@ -366,25 +366,16 @@ test("Hermes command router handles chat.history canonically", async () => {
     const result = await handleHermesCommand("chat.history", { sessionKey: "hermes:20260529_100000_history", limit: 1 });
 
     assert.equal(result?.ok, true);
-    assert.deepEqual((result as { payload?: Record<string, unknown> }).payload?.messages, [
-      {
-        id: "m2",
-        role: "assistant",
-        content: [
-          { type: "text", text: "visible reply" },
-          {
-            type: "file",
-            attachmentId: "file-history-1",
-            fileId: "file-history-1",
-            fileName: "report.pdf",
-            mimeType: "application/pdf",
-            transferState: "available",
-          },
-        ],
-        createdAt: "2026-05-29T02:00:01.000Z",
-        seq: 2,
-      },
-    ]);
+    const payload = (result as { payload?: Record<string, unknown> }).payload ?? {};
+    // Relay 只消费 canonical timelineSnapshot；legacy messages/items 不再随 res 重复传输。
+    assert.equal("messages" in payload, false);
+    assert.equal("items" in payload, false);
+    const snapshot = payload.timelineSnapshot as { messages?: Array<Record<string, unknown>> } | undefined;
+    assert.deepEqual(snapshot?.messages?.map((message) => [message.role, message.seq]), [["assistant", 2]]);
+    assert.deepEqual(
+      (snapshot?.messages?.[0]?.content as Array<Record<string, unknown>>).map((block) => block.type),
+      ["text", "file"],
+    );
   } finally {
     restoreEnv("CLAWCONNECT_HERMES_SESSION_STORE", previousStore);
     restoreEnv("HERMES_BIN", previousBin);

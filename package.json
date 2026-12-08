@@ -1,6 +1,6 @@
 {
   "name": "clawconnect-agent",
-  "version": "0.2.20",
+  "version": "0.2.21",
   "description": "ClawConnect host agent for OpenClaw remote access",
   "license": "MIT",
   "type": "module",

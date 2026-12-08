@@ -6,8 +6,11 @@ import { basename, dirname, join } from "node:path";
 import test, { afterEach } from "node:test";
 import { WebSocket } from "ws";
 
+import { RELAY_WS_BACKPRESSURE_HIGH_WATER_MARK_BYTES } from "./relay-server-connection.js";
+
 import {
   RELIABLE_RELAY_EVENT_DELIVERY_ID_MAX_LENGTH,
+  RELIABLE_RELAY_OUTBOX_MAX_ENTRY_BYTES,
   RELIABLE_RELAY_OUTBOX_STORAGE_SCOPE,
   RELIABLE_RELAY_RESPONSE_ID_MAX_LENGTH,
   ReliableRelayOutbox,
@@ -601,6 +604,159 @@ test("registry reports corrupt durable state as controlled storage unavailabilit
   });
   assert.equal(lookup.status, "rejected");
   if (lookup.status === "rejected") assert.equal(lookup.reason, "storage_unavailable");
+});
+
+test("single reliable entry limit stays below the WebSocket backpressure high-water mark", () => {
+  assert.ok(RELIABLE_RELAY_OUTBOX_MAX_ENTRY_BYTES < RELAY_WS_BACKPRESSURE_HIGH_WATER_MARK_BYTES);
+});
+
+test("oversized response is replaced by a deterministic error res under the same ACK key", () => {
+  const writes: string[] = [];
+  const outbox = new ReliableRelayOutbox("gw-oversized-res", { maxEntryBytes: 256, onError: () => undefined });
+  const oversized = { type: "res", id: "history-1", ok: true, payload: { blob: "x".repeat(1_024) } };
+
+  const first = outbox.enqueueIfReliable(oversized);
+  assert.deepEqual(first, { status: "accepted", key: "response_ack:history-1:response", duplicate: false });
+  // 同一超大响应重复入队得到同一替换内容，按 contentHash 判重而不是报内容冲突。
+  assert.deepEqual(outbox.enqueueIfReliable(oversized), {
+    status: "accepted",
+    key: "response_ack:history-1:response",
+    duplicate: true,
+  });
+  assert.ok(outbox.pendingBytes < 256);
+
+  outbox.attach(fakeSocket((value, callback) => {
+    writes.push(value);
+    callback();
+  }), "acknowledged");
+  assert.deepEqual(writes.map((value) => JSON.parse(value) as unknown), [{
+    type: "res",
+    id: "history-1",
+    ok: false,
+    error: {
+      code: "response_too_large",
+      message: `response_too_large bytes=${Buffer.byteLength(JSON.stringify(oversized))} maxBytes=256`,
+    },
+  }]);
+  assert.equal(outbox.acknowledgeResponse("history-1"), true);
+  assert.equal(outbox.pendingCount, 0);
+});
+
+test("oversized response replacement keeps the response phase", () => {
+  const writes: string[] = [];
+  const outbox = new ReliableRelayOutbox("gw-oversized-phase", { maxEntryBytes: 256, onError: () => undefined });
+  outbox.enqueueIfReliable({ type: "res", id: "send-1", ok: true, responsePhase: "terminal", payload: "y".repeat(1_024) });
+  outbox.attach(fakeSocket((value, callback) => {
+    writes.push(value);
+    callback();
+  }), "acknowledged");
+
+  const wire = JSON.parse(writes[0]!) as Record<string, unknown>;
+  assert.equal(wire.responsePhase, "terminal");
+  assert.equal(wire.ok, false);
+  assert.equal(outbox.acknowledgeResponse("send-1", "terminal"), true);
+});
+
+test("oversized canonical terminal is rejected without persistence or rewriting", () => {
+  const puts: StoredReliableRelayOutboxEntry[] = [];
+  const outbox = new ReliableRelayOutbox("gw-oversized-event", {
+    maxEntryBytes: 256,
+    onError: () => undefined,
+    storage: recordingStore({ put: (entry) => { puts.push(entry); } }),
+  });
+  const terminal = terminalEnvelope("oversized");
+  (terminal.payload as Record<string, unknown>).text = "z".repeat(1_024);
+
+  const result = outbox.enqueueIfReliable(terminal);
+  assert.equal(result.status, "rejected");
+  if (result.status === "rejected") assert.equal(result.reason, "entry_too_large");
+  assert.equal(outbox.pendingCount, 0);
+  assert.deepEqual(puts, []);
+});
+
+test("startup discards oversized durable entries and keeps deliverable ones", () => {
+  const storageDirectory = temporaryDirectory();
+  // 模拟旧版本：没有单条上限时写入的 WAL。
+  const legacyProcess = new ReliableRelayOutbox("gw-poison", {
+    storageDirectory,
+    relayIdentity: TEST_RELAY_IDENTITY,
+    maxEntryBytes: 1024 * 1024,
+  });
+  assert.equal(legacyProcess.enqueueIfReliable({
+    type: "res",
+    id: "history-poison",
+    ok: true,
+    payload: { blob: "p".repeat(4_096) },
+  }).status, "accepted");
+  assert.equal(legacyProcess.enqueueIfReliable(terminalEnvelope("small")).status, "accepted");
+  legacyProcess.dispose();
+
+  const errors: Error[] = [];
+  const upgraded = new ReliableRelayOutbox("gw-poison", {
+    storageDirectory,
+    relayIdentity: TEST_RELAY_IDENTITY,
+    maxEntryBytes: 1_024,
+    onError: (error) => { errors.push(error); },
+  });
+  assert.equal(upgraded.pendingCount, 1);
+  assert.match(errors[0]?.message ?? "", /^reliable_outbox_store_oversized_entry_discarded key=response_ack:history-poison:response /);
+  upgraded.dispose();
+
+  const restartedAgain = durableOutbox("gw-poison", storageDirectory);
+  assert.equal(restartedAgain.pendingCount, 1, "oversized entry removal must be durable");
+  restartedAgain.dispose();
+});
+
+test("delivery health fires immediately when the outbox is empty at attach", () => {
+  let healthy = 0;
+  const outbox = new ReliableRelayOutbox("gw-health-empty");
+  outbox.attach(fakeSocket((_value, callback) => callback()), "acknowledged", () => { healthy += 1; });
+  assert.equal(healthy, 1);
+});
+
+test("delivery health waits for the first ACK when a backlog is replayed", () => {
+  let healthy = 0;
+  const writes: string[] = [];
+  const outbox = new ReliableRelayOutbox("gw-health-backlog");
+  outbox.enqueueIfReliable({ type: "res", id: "cmd-a", ok: true });
+  outbox.enqueueIfReliable({ type: "res", id: "cmd-b", ok: true });
+  const socket = fakeSocket((value, callback) => {
+    writes.push(value);
+    callback();
+  });
+
+  outbox.attach(socket, "acknowledged", () => { healthy += 1; });
+  assert.equal(writes.length, 2);
+  assert.equal(healthy, 0, "a handshake alone must not reset reconnect backoff while backlog is unacknowledged");
+  assert.equal(outbox.acknowledgeResponse("cmd-a"), true);
+  assert.equal(healthy, 1);
+  assert.equal(outbox.acknowledgeResponse("cmd-b"), true);
+  assert.equal(healthy, 1, "health is reported once per connection");
+});
+
+test("delivery health is never reported for a connection that dropped before any ACK", () => {
+  let healthy = 0;
+  const outbox = new ReliableRelayOutbox("gw-health-dropped");
+  outbox.enqueueIfReliable({ type: "res", id: "cmd-a", ok: true });
+  const firstSocket = fakeSocket((_value, callback) => callback());
+  outbox.attach(firstSocket, "acknowledged", () => { healthy += 1; });
+  outbox.detach(firstSocket);
+
+  const secondSocket = fakeSocket((_value, callback) => callback());
+  outbox.attach(secondSocket, "acknowledged", () => { healthy += 10; });
+  assert.equal(outbox.acknowledgeResponse("cmd-a"), true);
+  assert.equal(healthy, 10);
+});
+
+test("legacy delivery health fires once the write-confirmed backlog drains", () => {
+  let healthy = 0;
+  let complete: ((error?: Error) => void) | undefined;
+  const outbox = new ReliableRelayOutbox("gw-health-legacy");
+  outbox.enqueueIfReliable({ type: "res", id: "cmd-legacy", ok: true });
+  outbox.attach(fakeSocket((_value, callback) => { complete = callback; }), "legacy_write_confirmed", () => { healthy += 1; });
+  assert.equal(healthy, 0);
+  complete?.();
+  assert.equal(healthy, 1);
 });
 
 function terminalEnvelope(suffix = "default"): Record<string, unknown> {

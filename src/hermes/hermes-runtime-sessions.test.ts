@@ -703,7 +703,7 @@ conn.close()
   }
 });
 
-test("runHermesChat keeps file-transfer turns on the buffered CLI path", async () => {
+test("runHermesChat streams file-transfer-capable mobile turns through the API when the terminal toolset is enabled", async () => {
   const root = mkdtempSync(join(tmpdir(), "hermes-chat-api-skills-"));
   const previousStore = process.env.CLAWCONNECT_HERMES_SESSION_STORE;
   const previousBin = process.env.HERMES_BIN;
@@ -803,9 +803,14 @@ test("runHermesChat keeps file-transfer turns on the buffered CLI path", async (
       { requestId: "run-api-skill", gatewayId: "gw-hermes", hermesFileTransferCapability: "cli" },
     );
 
-    assert.doesNotMatch(result.output, /已发送 \d+ 个文件/);
-    assert.equal(apiBodies.length, 0);
-    assert.equal(existsSync(cliCalledPath), true);
+    // 文件传输能力不再把整轮推到无增量的 CLI：API 健康且 terminal toolset 可用时走 API 流式，
+    // file-transfer 技能提示随 instructions 下发，CLI 不被调用。
+    assert.equal(result.output, "skill api reply");
+    assert.equal(apiBodies.length, 1);
+    assert.equal(existsSync(cliCalledPath), false);
+    // 新会话在 API 会话创建后即登记映射，首轮进行中的 history 也能定位到该 Hermes 会话。
+    const storedSessions = JSON.parse(readFileSync(storePath, "utf8")) as unknown;
+    assert.match(JSON.stringify(storedSessions), new RegExp(hermesSessionId));
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     restoreEnv("CLAWCONNECT_HERMES_SESSION_STORE", previousStore);
@@ -818,7 +823,7 @@ test("runHermesChat keeps file-transfer turns on the buffered CLI path", async (
   }
 });
 
-test("runHermesChat uses the CLI path for preloaded file-transfer mobile sends when the API server is configured", async () => {
+test("runHermesChat falls back to the CLI path for file-transfer-capable mobile sends when the API cannot confirm the terminal toolset", async () => {
   const root = mkdtempSync(join(tmpdir(), "hermes-chat-file-transfer-cli-"));
   const previousStore = process.env.CLAWCONNECT_HERMES_SESSION_STORE;
   const previousBin = process.env.HERMES_BIN;
@@ -923,6 +928,111 @@ test("runHermesChat uses the CLI path for preloaded file-transfer mobile sends w
     assert.equal(args.includes("file-transfer"), true);
     assert.equal(args.includes("--yolo"), true);
     assert.match(readFileSync(chatQueryPath, "utf8"), /\[ClawConnect mobile turn\]/);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    restoreEnv("CLAWCONNECT_HERMES_SESSION_STORE", previousStore);
+    restoreEnv("HERMES_BIN", previousBin);
+    restoreEnv("HERMES_PYTHON", previousPython);
+    restoreEnv("CLAWCONNECT_HERMES_API_URL", previousApiUrl);
+    restoreEnv("CLAWCONNECT_HERMES_API_KEY", previousApiKey);
+    restoreEnv("CLAWCONNECT_HERMES_STATE_DB", previousStateDb);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("runHermesChat continues a CLI-owned mapped session through the CLI when the API refuses to write it", async () => {
+  // 新版 Hermes 的 session authority 拒绝 API 写入 CLI/本地会话（permission_denied）。
+  // 已映射到这类会话的移动端会话必须改走 CLI 续写同一会话，不能失败、遗忘映射或另开会话。
+  const root = mkdtempSync(join(tmpdir(), "hermes-chat-api-refused-cli-"));
+  const previousStore = process.env.CLAWCONNECT_HERMES_SESSION_STORE;
+  const previousBin = process.env.HERMES_BIN;
+  const previousPython = process.env.HERMES_PYTHON;
+  const previousApiUrl = process.env.CLAWCONNECT_HERMES_API_URL;
+  const previousApiKey = process.env.CLAWCONNECT_HERMES_API_KEY;
+  const previousStateDb = process.env.CLAWCONNECT_HERMES_STATE_DB;
+  const chatArgsPath = join(root, "chat-args.json");
+  const cliSessionId = "20260722_103149_a83b06";
+  const apiChatCalls: string[] = [];
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    req.on("data", () => undefined);
+    req.on("end", () => {
+      if (req.method === "GET" && req.url === "/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      if (req.method === "GET" && req.url === "/v1/toolsets") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ name: "terminal", enabled: true }] }));
+        return;
+      }
+      if (req.method === "POST" && req.url === `/api/sessions/${cliSessionId}/chat/stream`) {
+        apiChatCalls.push(req.url);
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+        res.write("event: run.started\n");
+        res.write(`data: ${JSON.stringify({ session_id: cliSessionId })}\n\n`);
+        res.write("event: error\n");
+        res.write(`data: ${JSON.stringify({ session_id: cliSessionId, message: "permission_denied" })}\n\n`);
+        res.end();
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "not_found" }));
+    });
+  });
+
+  try {
+    const storePath = join(root, "sessions.json");
+    const binPath = join(root, "hermes-api-refused-cli");
+    writeFileSync(binPath, [
+      "#!/usr/bin/env node",
+      "const fs = require('fs');",
+      "const args = process.argv.slice(2);",
+      "if (args[0] === 'skills' && args[1] === 'list') { process.exit(2); }",
+      "if (args[0] === 'sessions' && args[1] === 'list') {",
+      "  console.log('Title                            Preview          Last Active   ID');",
+      `  console.log('Friendly chat                    hello            just now      ${cliSessionId}');`,
+      "  process.exit(0);",
+      "}",
+      "if (args[0] === 'sessions' && args[1] === 'export') {",
+      `  console.log(JSON.stringify({ sessionId: '${cliSessionId}', messages: [] }));`,
+      "  process.exit(0);",
+      "}",
+      "if (args[0] === 'status') { process.exit(0); }",
+      "if (args[0] === 'chat') {",
+      `  fs.writeFileSync(${JSON.stringify(chatArgsPath)}, JSON.stringify(args));`,
+      "  console.log('cli continued reply');",
+      "  process.exit(0);",
+      "}",
+      "process.exit(2);",
+      "",
+    ].join("\n"), "utf8");
+    chmodSync(binPath, 0o755);
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address() as AddressInfo;
+    process.env.CLAWCONNECT_HERMES_SESSION_STORE = storePath;
+    process.env.HERMES_BIN = binPath;
+    process.env.CLAWCONNECT_HERMES_API_URL = `http://127.0.0.1:${address.port}`;
+    process.env.CLAWCONNECT_HERMES_API_KEY = "test-api-key";
+    process.env.CLAWCONNECT_HERMES_STATE_DB = join(root, "missing-state.db");
+    await rememberHermesSession("main", {
+      sessionKey: "main",
+      hermesSessionId: cliSessionId,
+      displayName: "main",
+      kind: "hermes",
+    });
+
+    const result = await runHermesChat(
+      { sessionKey: "main", message: "continue the conversation" },
+      { requestId: "run-api-refused", gatewayId: "gw-hermes", hermesFileTransferCapability: "cli" },
+    );
+
+    assert.deepEqual(apiChatCalls, [`/api/sessions/${cliSessionId}/chat/stream`]);
+    assert.match(result.output, /cli continued reply/);
+    const args = JSON.parse(readFileSync(chatArgsPath, "utf8")) as string[];
+    assert.equal(args[args.indexOf("--resume") + 1], cliSessionId);
+    assert.equal(await getMappedHermesSessionId("main"), cliSessionId);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     restoreEnv("CLAWCONNECT_HERMES_SESSION_STORE", previousStore);

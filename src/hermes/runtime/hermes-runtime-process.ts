@@ -251,6 +251,16 @@ export function isHermesUnresumableMappedSessionError(error: unknown): boolean {
   return isHermesMissingSessionError(error) || isHermesReadOnlySessionError(error);
 }
 
+/**
+ * 新版 Hermes 的 session authority 不允许 API 调用方写入平台为 LOCAL 的会话
+ * （CLI/本地创建的 `YYYYMMDD_HHMMSS_*`、`local-*` 会话），返回确定性错误码 `permission_denied`。
+ * 这类会话仍可由 CLI 续写；调用方应改走 CLI，不能遗忘映射或另开会话。
+ */
+export function isHermesApiSessionWriteRefusedError(error: unknown): boolean {
+  const message = typeof error === "string" ? error : errorMessageWithOutput(error);
+  return /\bpermission_denied\b/.test(message);
+}
+
 export function isHermesUnknownSkillError(error: unknown): boolean {
   const message = typeof error === "string" ? error : errorMessageWithOutput(error);
   return /\bunknown_skill\b/i.test(message)

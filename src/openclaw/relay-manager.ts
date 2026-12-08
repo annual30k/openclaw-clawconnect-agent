@@ -43,7 +43,12 @@ import {
   withTimeout,
   type HistoryResponse,
 } from "./relay/chat-history.js";
+import { normalizeHistoryLimit } from "./relay/chat-history-normalizers.js";
 import { watchOpenClawSourceCommit, type OpenClawSourceCommitWatcher } from "./relay/openclaw-source-commit-watcher.js";
+import {
+  compactHistoryResponseForRelay,
+  readHistoryPageWithinByteBudget,
+} from "../core/relay/history-response-budget.js";
 import { createSourceCommitCheckpointClient } from "../core/relay/source-commit-checkpoint-client.js";
 import {
   createSourceCommitPublishFlow,
@@ -405,7 +410,8 @@ export async function runRelayManager(opts: RelayManagerOptions): Promise<boolea
       if (enqueue.status === "not_reliable") return undefined;
       if (enqueue.status === "accepted") return { status: "delivered" };
       console.error(`[relay] reliable frame rejected reason=${enqueue.reason}: ${enqueue.error.message}`);
-      disconnectRelaySocketForRecovery(relayWs, "reliable_outbox_overload");
+      // 超大单帧与连接健康无关，断连重连只会重复同一失败；其余拒绝原因说明本连接/存储不可用。
+      if (enqueue.reason !== "entry_too_large") disconnectRelaySocketForRecovery(relayWs, "reliable_outbox_overload");
       return { status: "retryable", error: enqueue.error };
     }
 
@@ -630,6 +636,23 @@ export async function runRelayManager(opts: RelayManagerOptions): Promise<boolea
         projectionVersion: 3,
         projectionGatewayId: opts.gatewayId,
         sessionDefaults,
+      });
+    }
+
+    /**
+     * 发往 Relay 的 chat.history 响应：先外链化媒体、去掉 legacy 重复数组，
+     * 再按字节预算确定性缩小 limit，保证单帧不会撑爆 WebSocket 高水位与可靠 outbox。
+     */
+    async function readRelayChatHistoryResponse(params: unknown): Promise<unknown> {
+      const paramsRecord: Record<string, unknown> = params && typeof params === "object" && !Array.isArray(params)
+        ? params as Record<string, unknown>
+        : {};
+      return readHistoryPageWithinByteBudget({
+        requestedLimit: normalizeHistoryLimit(paramsRecord.limit),
+        read: async (limit) => compactHistoryResponseForRelay(await relayOutgoingMediaForResponse(
+          "chat.history",
+          await requestChatHistoryFromClawConnect({ ...paramsRecord, limit }),
+        )),
       });
     }
 
@@ -1318,10 +1341,11 @@ export async function runRelayManager(opts: RelayManagerOptions): Promise<boolea
         }
         const deliveryMode = reliableDeliveryModeFromRelayHello(msg);
         relayEventsAcknowledged = deliveryMode === "acknowledged";
-        deliveryOutbox.attach(relayWs, deliveryMode);
+        // 投递健康（积压清空或首个 ACK）才算连接就绪：握手成功但积压帧被反复背压断开时，
+        // 不重置重连退避，避免 500ms 级闪断闪连。
+        deliveryOutbox.attach(relayWs, deliveryMode, () => opts.onRelayReady?.());
         console.log(`[relay] reliable delivery mode=${deliveryMode}`);
         sourceCommitCheckpoints.markRelayHello(msg.protocolCapabilities);
-        opts.onRelayReady?.();
         return;
       }
 
@@ -1512,7 +1536,7 @@ export async function runRelayManager(opts: RelayManagerOptions): Promise<boolea
         };
         let identity: OpenClawChatRunIdentity | undefined;
         let result = commandMethod === "chat.history"
-          ? await requestChatHistoryFromClawConnect(params)
+          ? await readRelayChatHistoryResponse(params)
           : await gatewayClient!.request(commandMethod, params, {
               // response 帧内同步登记，保证紧随其后的首个 delta 已能解析 canonical 身份。
               onResponse: (response) => {
@@ -1569,8 +1593,8 @@ export async function runRelayManager(opts: RelayManagerOptions): Promise<boolea
             const externallyIdentifiedResult = commandMethod === "chat.send" && canonicalRunId
               ? canonicalizeOpenClawChatSendResult(result, canonicalRunId)
               : result;
-            const responsePayload = await relayOutgoingMediaForResponse(commandMethod, externallyIdentifiedResult);
-            send({ type: "res", id: requestId, ok: true, payload: responsePayload });
+            // chat.history 已在 readRelayChatHistoryResponse 内完成媒体外链化与字节预算。
+            send({ type: "res", id: requestId, ok: true, payload: externallyIdentifiedResult });
           }
         })
         .catch((err: unknown) => {

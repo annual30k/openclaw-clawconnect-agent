@@ -11,6 +11,7 @@ import type { RelayManagerOptions } from "./relay/relay-manager-protocol.js";
 import { openClawChatRunIdentities } from "./relay/chat-run-identity.js";
 import { clearReliableRelayOutboxesForTests } from "../core/relay/reliable-relay-outbox-registry.js";
 import { canonicalProjectionMessageId } from "../core/relay/timeline-projection-v3.js";
+import { RELAY_HISTORY_RESPONSE_MAX_BYTES } from "../core/relay/history-response-budget.js";
 
 const reliableOutboxStorageDirectory = mkdtempSync(join(tmpdir(), "clawconnect-openclaw-manager-test-"));
 
@@ -2194,11 +2195,131 @@ test("relay manager answers chat.history cursor pages from OpenClaw transcripts 
     await waitFor(() => relayMessages.some((message) => message.type === "res" && message.id === "history-1"), 4_000);
     const response = relayMessages.find((message) => message.type === "res" && message.id === "history-1");
     assert.equal(response?.ok, true);
-    const payload = response?.payload as { messages?: Array<Record<string, unknown>>; hasMore?: boolean; nextCursor?: string; newestCursor?: string };
-    assert.deepEqual(payload.messages?.map((message) => message.seq), [3, 4, 5, 6, 7]);
+    const payload = response?.payload as {
+      messages?: unknown;
+      timelineSnapshot?: { messages?: Array<Record<string, unknown>> };
+      hasMore?: boolean;
+      nextCursor?: string;
+      newestCursor?: string;
+    };
+    // 发往 Relay 的 history 只携带 canonical timelineSnapshot，不再重复 legacy messages 数组。
+    assert.equal("messages" in payload, false);
+    assert.deepEqual(payload.timelineSnapshot?.messages?.map((message) => message.sourceOrderSeq), [3, 4, 5, 6, 7]);
     assert.equal(payload.hasMore, true);
     assert.equal(payload.nextCursor, "seq:3");
     assert.equal(payload.newestCursor, "seq:7");
+    assert.deepEqual(gatewayHistoryRequests, []);
+  } finally {
+    abort.abort();
+    gatewaySocket?.close(1000, "test done");
+    await manager.catch(() => false);
+    await closeServer(relayServer);
+    await closeServer(gatewayServer);
+    if (previousOpenClawHome === undefined) {
+      delete process.env.CLAWCONNECT_OPENCLAW_HOME;
+    } else {
+      process.env.CLAWCONNECT_OPENCLAW_HOME = previousOpenClawHome;
+    }
+    await openclawHome.cleanup();
+  }
+});
+
+test("relay manager shrinks an oversized chat.history page to the relay byte budget with consistent cursors", async () => {
+  const openclawHome = await createOpenClawHomeFixture(40, 100 * 1024);
+  const previousOpenClawHome = process.env.CLAWCONNECT_OPENCLAW_HOME;
+  process.env.CLAWCONNECT_OPENCLAW_HOME = openclawHome.home;
+
+  const relayServer = new WebSocketServer({ port: 0 });
+  const gatewayServer = new WebSocketServer({ port: 0 });
+  const abort = new AbortController();
+  const relayMessages: Array<Record<string, unknown>> = [];
+  const gatewayHistoryRequests: unknown[] = [];
+  let relaySocket: WebSocket | undefined;
+  let gatewaySocket: WebSocket | undefined;
+
+  relayServer.on("connection", (socket) => {
+    relaySocket = socket;
+    sendRelayHello(socket, "gw-test");
+    socket.on("message", (raw) => {
+      relayMessages.push(JSON.parse(raw.toString()) as Record<string, unknown>);
+    });
+  });
+
+  gatewayServer.on("connection", (socket) => {
+    gatewaySocket = socket;
+    socket.send(JSON.stringify({
+      type: "event",
+      event: "connect.challenge",
+      payload: { nonce: "nonce-1", ts: Date.now() },
+    }));
+    socket.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString()) as {
+        type?: string;
+        id?: string;
+        method?: string;
+        params?: unknown;
+      };
+      if (msg.type !== "req" || !msg.id) {
+        return;
+      }
+      if (msg.method === "chat.history") {
+        gatewayHistoryRequests.push(msg.params);
+      }
+      socket.send(JSON.stringify({
+        type: "res",
+        id: msg.id,
+        ok: true,
+        payload: msg.method === "config.get" ? sessionDefaultsPayload() : {},
+      }));
+    });
+  });
+
+  const relayAddress = relayServer.address();
+  const gatewayAddress = gatewayServer.address();
+  assert.ok(relayAddress && typeof relayAddress === "object");
+  assert.ok(gatewayAddress && typeof gatewayAddress === "object");
+
+  const manager = runRelayManager({
+    relayServerUrl: `http://127.0.0.1:${relayAddress.port}`,
+    gatewayId: "gw-test",
+    relaySecret: "secret",
+    gatewayUrl: `ws://127.0.0.1:${gatewayAddress.port}`,
+    signal: abort.signal,
+  });
+
+  try {
+    await waitFor(() => Boolean(relaySocket) && relayMessages.some((message) => message.type === "gateway_connected"), 4_000);
+    relaySocket?.send(JSON.stringify({
+      type: "cmd",
+      id: "history-1",
+      method: "chat.history",
+      params: {
+        sessionKey: "agent:main:main",
+        limit: 40,
+        direction: "older",
+      },
+    }));
+
+    await waitFor(() => relayMessages.some((message) => message.type === "res" && message.id === "history-1"), 4_000);
+    const response = relayMessages.find((message) => message.type === "res" && message.id === "history-1");
+    assert.equal(response?.ok, true);
+    const payload = response?.payload as {
+      timelineSnapshot?: { messages?: Array<Record<string, unknown>>; hasMore?: boolean; nextCursor?: string | null };
+      hasMore?: boolean;
+      nextCursor?: string;
+      newestCursor?: string;
+    };
+    // 40 条 × 100KB 约 4MB；必须缩页到预算内，保留最新的连续消息，并由同一分页规则给出游标。
+    assert.ok(Buffer.byteLength(JSON.stringify(response)) <= RELAY_HISTORY_RESPONSE_MAX_BYTES + 1024);
+    const seqs = payload.timelineSnapshot?.messages?.map((message) => message.sourceOrderSeq) as number[];
+    assert.ok(seqs.length > 0 && seqs.length < 40);
+    assert.equal(seqs.at(-1), 40);
+    assert.deepEqual(seqs, Array.from({ length: seqs.length }, (_, index) => 41 - seqs.length + index));
+    assert.equal(payload.hasMore, true);
+    assert.equal(payload.nextCursor, `seq:${seqs[0]}`);
+    assert.equal(payload.newestCursor, "seq:40");
+    assert.equal(payload.timelineSnapshot?.hasMore, true);
+    assert.equal(payload.timelineSnapshot?.nextCursor, `seq:${seqs[0]}`);
     assert.deepEqual(gatewayHistoryRequests, []);
   } finally {
     abort.abort();
@@ -2319,10 +2440,11 @@ test("relay manager queries and canonicalizes non-main OpenClaw v4 history", asy
     const response = relayMessages.find((message) => message.type === "res" && message.id === "history-non-main");
     assert.equal(response?.ok, true);
     const payload = response?.payload as {
-      messages?: Array<Record<string, unknown>>;
+      messages?: unknown;
       timelineSnapshot?: { messages?: Array<Record<string, unknown>> };
     };
-    assert.deepEqual(payload.messages?.map((message) => message.role), ["user", "assistant"]);
+    assert.equal("messages" in payload, false);
+    assert.deepEqual(payload.timelineSnapshot?.messages?.map((message) => message.role), ["user", "assistant"]);
     assert.deepEqual(payload.timelineSnapshot?.messages?.map((message) => message.messageId), [
       canonicalProjectionMessageId({
         gatewayType: "openclaw",
@@ -2507,8 +2629,11 @@ test("relay manager removes duplicate OpenClaw prompt mirrors before serving tra
     await waitFor(() => relayMessages.some((message) => message.type === "res" && message.id === "history-1"), 4_000);
     const response = relayMessages.find((message) => message.type === "res" && message.id === "history-1");
     assert.equal(response?.ok, true);
-    const payload = response?.payload as { messages?: Array<Record<string, unknown>> };
-    assert.deepEqual(payload.messages?.map((message) => message.id), ["original-user", "assistant-1"]);
+    const payload = response?.payload as { timelineSnapshot?: { messages?: Array<Record<string, unknown>> } };
+    assert.deepEqual(
+      payload.timelineSnapshot?.messages?.map((message) => message.sourceMessageId),
+      ["original-user", "assistant-1"],
+    );
 
     const rewrittenTranscript = await readFile(transcriptPath, "utf8");
     assert.equal(rewrittenTranscript.includes("prompt-mirror"), false);
@@ -2847,7 +2972,10 @@ function sessionDefaultsPayload(): Record<string, unknown> {
   };
 }
 
-async function createOpenClawHomeFixture(messageCount: number): Promise<{ home: string; cleanup: () => Promise<void> }> {
+async function createOpenClawHomeFixture(
+  messageCount: number,
+  textPaddingBytes = 0,
+): Promise<{ home: string; cleanup: () => Promise<void> }> {
   const fixture = await createEmptyOpenClawHomeFixture();
   const sessionsDir = join(fixture.home, "agents", "main", "sessions");
   const transcriptPath = join(sessionsDir, "session-1.jsonl");
@@ -2859,7 +2987,7 @@ async function createOpenClawHomeFixture(messageCount: number): Promise<{ home: 
       timestamp: new Date(Date.UTC(2026, 4, 28, 1, 0, seq)).toISOString(),
       message: {
         role: seq % 2 === 0 ? "assistant" : "user",
-        content: [{ type: "text", text: `message ${seq}` }],
+        content: [{ type: "text", text: `message ${seq}`.padEnd(textPaddingBytes, ".") }],
       },
     };
   });
